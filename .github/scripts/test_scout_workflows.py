@@ -18,7 +18,7 @@ import verify_docker_images as verification
 from scout_reports import Finding
 
 
-SSL = Finding("CVE-2026-95691", "pkg:apk/alpine/libssl3", "3.5.9-r0", "3.5.9-r1")
+SSL = Finding("CVE-2026-95691", "pkg:apk/alpine/libssl3", "3.5.9-r0", "3.5.9-r1", origin="openssl")
 MUSL = Finding("CVE-2026-107891", "pkg:apk/alpine/musl", "1.2.6-r3", "1.2.6-r6")
 XML = Finding("CVE-2026-86140", "pkg:apk/alpine/libxml2", "2.13.9-r2", "not fixed")
 DIGEST = "sha256:" + "a" * 64
@@ -70,6 +70,56 @@ class ScoutReportsTest(unittest.TestCase):
             with patch.object(scout_reports.subprocess, "run", side_effect=run):
                 with self.assertRaises(ValueError):
                     scout_reports.scan("image@" + DIGEST, "linux/amd64", root / "report.json")
+
+    def test_reconciliation_requires_a_matching_alpine_fix(self):
+        cases = [
+            ("musl@1.2.6-r3?distro=alpine-3.24.4", MUSL.cve, True),
+            ("musl-utils@1.2.6-r3?distro=alpine-3.24.4&upstream=musl", MUSL.cve, True),
+            ("musl@1.2.6-r2?distro=alpine-3.24.4", MUSL.cve, False),
+            ("musl@1.2.6-r3?distro=alpine-3.25", MUSL.cve, False),
+            ("musl@1.2.6-r3?arch=x86_64", MUSL.cve, False),
+            ("musl@1.2.6-r3?distro=alpine-3.24&distro=alpine-3.25", MUSL.cve, False),
+            ("musl@1.2.6-r3?distro=alpine-3.24", SSL.cve, False),
+            ("other@1.2.6-r3?distro=alpine-3.24", MUSL.cve, False),
+            ("libssl3@3.5.9-r1?distro=alpine-3.24&upstream=openssl", SSL.cve, True),
+        ]
+        secdb = {"packages": [
+            {"pkg": {"name": "musl", "secfixes": {MUSL.version: [MUSL.cve]}}},
+            {"pkg": {"name": "openssl", "secfixes": {SSL.fixed: [SSL.cve]}}},
+        ]}
+
+        def open_secdb(url, *, timeout):
+            branch, filename = url.rsplit("/", 2)[1:]
+            repository = filename.removesuffix(".json")
+            if branch != "v3.24":
+                raise OSError("unavailable branch")
+            return io.BytesIO(json.dumps({**secdb, "distroversion": branch, "reponame": repository}).encode())
+
+        self.addCleanup(scout_reports.alpine_secfixes.cache_clear)
+        for coordinate, cve, excluded in cases:
+            with self.subTest(coordinate=coordinate, cve=cve), tempfile.TemporaryDirectory() as tmp:
+                path = self.report(Path(tmp))
+                document = json.loads(path.read_text())
+                run = document["runs"][0]
+                run["tool"]["driver"]["rules"] = [{"id": cve, "properties": {
+                    "purls": [f"pkg:apk/alpine/{coordinate}"], "fixed_version": MUSL.fixed,
+                }}]
+                run["results"][0]["ruleId"] = cve
+
+                def run_scout(*args, **kwargs):
+                    path.write_text(json.dumps(document))
+                    return subprocess.CompletedProcess([], 2, "", "")
+
+                with patch.object(scout_reports.subprocess, "run", side_effect=run_scout), \
+                     patch.object(scout_reports, "urlopen", side_effect=open_secdb):
+                    findings = scout_reports.scan("image@" + DIGEST, "linux/amd64", path)
+                raw_findings = scout_reports.read_findings(path)
+                self.assertEqual(len(raw_findings), 1)
+                self.assertEqual(findings, set() if excluded else raw_findings)
+                log = path.with_suffix(".log").read_text()
+                self.assertEqual("lists " in log, excluded)
+                if "alpine-3.25" in coordinate and "alpine-3.24" not in coordinate:
+                    self.assertIn("Could not read", log)
 
     def test_scans_disable_attached_vex_suppressions(self):
         # Baselines and candidates can carry different VEX attestations even
